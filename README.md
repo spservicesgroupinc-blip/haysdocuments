@@ -19,9 +19,19 @@ Copy `.env.example` to `.env.local` and set:
 | `VITE_APPS_SCRIPT_URL` | Deployed Apps Script `/exec` URL (the job database) |
 | `VITE_GOOGLE_CLIENT_ID` | OAuth client for Google Drive/Sheets features (web only) |
 | `VITE_DEV_SHARED_SECRET` | **Local development only** — disables auth. Never ship a build with this set. |
-| `DEEPSEEK_API_KEY` | Set in Google Apps Script Properties, never in the frontend environment |
+| `OPENROUTER_API_KEY` | Set in Google Apps Script Properties, never in the frontend environment |
 
 Vite inlines `VITE_*` values at build time — restart `npm run dev` (or rebuild) after changes.
+
+AI intake uses OpenRouter's `openrouter/free` router to select an available free
+model. Set `OPENROUTER_API_KEY` in the backend's **Project Settings > Script
+Properties** and deploy the updated `Code.gs` as a new version of the existing
+deployment. The key is never bundled in the web or desktop app. No paid-model
+fallback is configured; free-model limits or outages return an error and leave
+the current job untouched. Manual entry, PDFs, and change-order math work without AI.
+Only the uploaded or pasted intake text is sent, never the shared customer list.
+The selected free model/provider may vary; review OpenRouter's account privacy
+settings and the selected providers' data policies before submitting customer data.
 
 If saving reports a non-JSON response, check the configured `/exec` URL first. The client
 normalizes copied links and Google account-specific URLs to the public deployment URL.
@@ -47,6 +57,33 @@ After updating the backend, deploy `src/apps-script/Code.gs` as a **new version 
 existing deployment**, keeping its `/exec` URL. `npm run apps:paste` and
 `npm run apps:chunks` regenerate the editor paste files from this source.
 
+## AI document autofill
+
+Uploaded PDFs and text files (or pasted document text) are analyzed through the
+authenticated Apps Script `analyzeIntake` action. OpenRouter extracts the customer,
+insurance, financial, team and production fields; the app fills the job form and
+marks extracted fields for review. Only the uploaded text is sent, never the saved
+customer reference list. Image-only scans still require a text layer or OCR before intake.
+
+Set `OPENROUTER_API_KEY` in **Apps Script > Project Settings > Script Properties**,
+then deploy the updated `src/apps-script/Code.gs` as a new version of the existing
+web app. The backend requests `google/gemma-4-31b-it:free` and can try
+`dots-studio/dots-3-note-preview:free` once if the first provider is unavailable
+or its completed response is malformed. It requires JSON support and limits
+provider prompt, completion, request and image prices to zero. Account quota,
+authentication and refusal errors stop immediately. No paid model is configured.
+Free-model availability and account quotas can
+cause an analysis error; job fields stay unchanged on failure.
+See [OpenRouter free model fallbacks](https://openrouter.ai/docs/guides/routing/model-fallbacks) and
+[provider price limits](https://openrouter.ai/docs/guides/routing/provider-selection#max-price).
+
+For a local live check using synthetic document text, place the key in the ignored
+`.env.openrouter.local` as `OPENROUTER_API_KEY=...`, then run
+`npm run ai:check`. This exercises the backend request and the job autofill mapping
+without sending customer data. This local file is not read by Apps Script: the
+Script Property must still be set in the deployed project. Never use a `VITE_`
+variable for an AI key.
+
 ## Commands
 
 | Command | What it does |
@@ -57,6 +94,8 @@ existing deployment**, keeping its `/exec` URL. `npm run apps:paste` and
 | `npm run lint` | Type-check (`tsc --noEmit`) |
 | `npm run pdf:checklist:test` | Approved production checklist layout, populated fields, editing targets and long-value checks |
 | `npm run database:test` | Save/sync/transport regressions, including real IndexedDB transactions |
+| `npm run customers:test` | Customer reference and free-only OpenRouter intake regressions |
+| `npm run ai:check` | Live OpenRouter extraction and autofill check using synthetic text and the locally stored key |
 | `npm run apps:test:drafts` | Current backend draft/job write locks, round trips and session heartbeat checks |
 | `npm run save:ui:test` | Chromium tests for recovery, saving while editing and connection failures (run `npx playwright install chromium` once) |
 | `npm run verify` | Full gate: lint + backend tests + parser tests + build |
@@ -79,6 +118,26 @@ from the printed form (loss address, job name and self-pay) remain in the fields
 The manager line uses the branch manager. To regenerate the embedded blank artwork
 from the approved reference, run `python scripts/prepare-checklist-template.py <reference.pdf>`
 with `pypdf` installed. The script checks the source fingerprint before removing entries.
+
+## Multiple change orders
+
+The Change Order section keeps a draft and a history of recorded orders for each job.
+After an order is authorized, choose **Record order & start next**. This saves the
+order on the device, queues the job for cloud sync, and starts the next numbered
+draft. Previewing or downloading an order never adds it to the balance a second time.
+
+The original contract sum is locked when the first order is recorded. Each later
+order uses that original sum plus the net of all recorded increases and decreases,
+then applies the current adjustment. “Unchanged” applies $0. Calculations use integer
+cents and are shared by the screen, standalone PDF and combined packet. Earlier
+orders can be previewed and downloaded from history with their original figures;
+filenames include the order number. Correct a recorded order with another order.
+
+For an existing job whose earlier orders were made outside this app, enter their
+net amount in **Earlier changes made outside this app** before recording the first
+order here. Old PDFs cannot reconstruct that history automatically. The job's
+existing database record size limit still applies to the combined history and notes.
+Run `npm run changes:test` for the calculation and PDF checks.
 
 ## PWA (browser install)
 

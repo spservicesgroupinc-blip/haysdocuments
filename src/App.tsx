@@ -59,6 +59,7 @@ import { Navbar } from './components/Navbar';
 import { MobileSectionNav, Sidebar, WORKSPACE_SECTIONS } from './components/Sidebar';
 import type { WorkspaceTab } from './components/Sidebar';
 import { SavedCustomersPage } from './components/SavedCustomersPage';
+import { JobWorkspace } from './components/JobWorkspace';
 import { CustomerImportPage } from './components/CustomerImportPage';
 import { FinancialSummaryCard } from './components/FinancialSummaryCard';
 import { SectionCustomer } from './components/SectionCustomer';
@@ -75,6 +76,7 @@ import { ConfirmModal } from './components/ConfirmModal';
 import { PwaStatus } from './components/PwaStatus';
 import { ProvenanceRecord } from './services/intakeParser';
 import { getMissingJobFields, type MissingJobField } from './services/jobReadiness';
+import { recordChangeOrder } from './services/changeOrders';
 import { CHECKLIST_BOXES } from './types/productionChecklist';
 import { ArrowLeft, ArrowRight, Loader2 } from 'lucide-react';
 
@@ -93,6 +95,8 @@ export default function App() {
   // Preview Modal state
   const [previewTitle, setPreviewTitle] = useState<string>('');
   const [previewDoc, setPreviewDoc] = useState<JobDocument | null>(null);
+  const previewSnapshotRef = React.useRef<RestorationJobData | null>(null);
+  const [isSnapshotPreview, setIsSnapshotPreview] = useState(false);
   const [previewBytes, setPreviewBytes] = useState<Uint8Array | null>(null);
   const [previewSpans, setPreviewSpans] = useState<PdfFieldSpan[]>([]);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
@@ -396,18 +400,23 @@ export default function App() {
   const handleLoadJob = async (id: string) => {
     // Continue editing the open workspace without replacing its draft with a saved copy.
     if (recordId === id) {
-      setActiveTab('customer');
+      setActiveTab('dashboard');
       return;
     }
     const request = ++jobLoadRequestRef.current;
     const session = workspaceSessionRef.current;
     try {
+      // Keep the document draft discoverable in Jobs before replacing the form.
+      if (isDirty) {
+        await flushDraftSave();
+        await saveJobOffline(jobDataRef.current);
+      }
       const { job, fromCache } = await loadJobOffline(id);
       if (request !== jobLoadRequestRef.current || session !== workspaceSessionRef.current) return;
       replaceJob(job);
       setRecordId(job.recordId ?? id);
       clearJobArtifacts();
-      setActiveTab('customer');
+      setActiveTab('dashboard');
       const who = job.customer.customerName || 'record';
       const label = `(${job.customer.jobNumber || 'no job number'})`;
       showStatus(
@@ -478,10 +487,6 @@ export default function App() {
         midProgressPayment,
         balancePayment,
       },
-      changeOrder: {
-        ...current.changeOrder,
-        originalContractSum: rcvVal,
-      },
     };
   };
 
@@ -525,6 +530,35 @@ export default function App() {
     }));
   };
 
+  const handleRecordChangeOrder = async () => {
+    if (saveInProgressRef.current) return;
+    const snapshot = jobDataRef.current;
+    const generation = workspaceGenerationRef.current;
+    saveInProgressRef.current = true;
+    setIsSavingJob(true);
+    try {
+      const next = recordChangeOrder(snapshot);
+      const outcome = await saveJobOffline(next);
+      if (workspaceGenerationRef.current !== generation) return;
+      // A recorded order must survive an immediate reload, without waiting for
+      // the normal debounced workspace autosave after the next render.
+      scheduleDraftSave(outcome.record, outcome.recordId);
+      await flushDraftSave();
+      if (workspaceGenerationRef.current !== generation) return;
+      setRecordId(outcome.recordId);
+      if (jobDataRef.current === snapshot) replaceJob(outcome.record);
+      else setJobData(latest => ({ ...latest, recordId: outcome.recordId,
+        changeOrderHistory: next.changeOrderHistory, changeOrder: next.changeOrder }));
+      void readCachedJobSummaries().then(setSavedJobs).catch(() => {});
+      showStatus('success', `${snapshot.changeOrder.changeOrderNumber} recorded on this device and queued for sync. ${next.changeOrder.changeOrderNumber} is ready.`);
+    } catch (err: any) {
+      showStatus('error', err?.message || 'Could not record this change order.');
+    } finally {
+      saveInProgressRef.current = false;
+      setIsSavingJob(false);
+    }
+  };
+
   const handleChecklistChange = (
     field: keyof RestorationJobData['checklist'],
     value: any
@@ -546,7 +580,9 @@ export default function App() {
   };
 
   // Preview Document Handler
-  const handleOpenPreview = async (doc: JobDocument) => {
+  const handleOpenPreview = async (doc: JobDocument, snapshot?: RestorationJobData) => {
+    previewSnapshotRef.current = snapshot ?? null;
+    setIsSnapshotPreview(!!snapshot);
     setPreviewTitle(doc.title);
     setPreviewDoc(doc);
     setPreviewBytes(null);
@@ -555,7 +591,7 @@ export default function App() {
     setIsPreviewLoading(true);
 
     try {
-      const { bytes, spans } = await generateDocWithSpans(doc.generator, jobDataRef.current);
+      const { bytes, spans } = await generateDocWithSpans(doc.generator, snapshot ?? jobDataRef.current);
       setPreviewBytes(bytes);
       setPreviewSpans(spans);
     } catch (err: any) {
@@ -621,6 +657,8 @@ export default function App() {
 
   /** Routes an edit from the click-to-edit PDF preview into the job record. */
   const handlePdfFieldChange = (field: string, value: string) => {
+    if (jobDataRef.current.changeOrderHistory?.length &&
+      ['changeOrder.originalContractSum', 'changeOrder.netPreviousChanges'].includes(field)) return;
     const dot = field.indexOf('.');
     if (dot === -1) return;
     const section = field.slice(0, dot);
@@ -680,8 +718,9 @@ export default function App() {
   const handlePreviewDownload = async () => {
     if (!previewDoc) return;
     try {
-      const bytes = await previewDoc.generator(jobDataRef.current);
-      downloadPdf(bytes, previewDoc.buildFileName(jobDataRef.current));
+      const snapshot = previewSnapshotRef.current ?? jobDataRef.current;
+      const bytes = await previewDoc.generator(snapshot);
+      downloadPdf(bytes, previewDoc.buildFileName(snapshot));
     } catch (err) {
       console.error('Download error:', err);
     }
@@ -691,7 +730,7 @@ export default function App() {
   const handleSaveDocToDrive = () => {
     if (!previewDoc) return;
     const doc = previewDoc;
-    const snapshot = jobDataRef.current;
+    const snapshot = previewSnapshotRef.current ?? jobDataRef.current;
     const session = workspaceSessionRef.current;
     const fileName = doc.buildFileName(snapshot);
 
@@ -951,6 +990,12 @@ export default function App() {
               />
             )}
 
+            <JobWorkspace
+              key={`${currentUser?.email || 'developer'}:${recordId || 'unsaved'}`}
+              job={jobData} recordId={recordId} tab={activeTab} navigate={handleNavigate}
+              preview={handleOpenPreview} online={syncState.online}
+            />
+
             {activeTab === 'customerImport' && (
               <CustomerImportPage
                 key={currentUser?.email || 'developer'}
@@ -1008,13 +1053,14 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'changeOrder' && (
+            {activeTab === 'legacyChangeOrder' && (
               <SectionChangeOrder
                 data={jobData.changeOrder}
-                contractRcv={jobData.financials.totalApprovedRcv}
                 jobData={jobData}
                 onPreview={handleOpenPreview}
                 onChange={handleChangeOrderChange}
+                onRecordOrder={handleRecordChangeOrder}
+                isSaving={isSavingJob}
               />
             )}
 
@@ -1099,7 +1145,8 @@ export default function App() {
         }}
         onDownload={handlePreviewDownload}
         jobData={jobData}
-        editableFields={previewDoc ? getPdfFieldSchema(previewDoc.id) : []}
+        editableFields={previewDoc ? getPdfFieldSchema(previewDoc.id).filter(field =>
+          !jobData.changeOrderHistory?.length || !['changeOrder.originalContractSum', 'changeOrder.netPreviousChanges'].includes(field.key)) : []}
         spans={previewSpans}
         onFieldChange={handlePdfFieldChange}
         onSaveToDrive={previewDoc ? handleSaveDocToDrive : undefined}
